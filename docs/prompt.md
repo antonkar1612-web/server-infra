@@ -68,3 +68,57 @@
 - Новые сервисы — по паттерну `server-services/services/<name>/` +
   блок в `docker-compose.yml`.
 - Учитывать бесплатный лимит OpenRouter (50 запросов/день).
+
+
+## Последовательность восстановления (Disaster Recovery)
+
+Если сервер полностью потерян (чистая Ubuntu 24.04), выполнять строго по шагам:
+
+1. Базовая ОС: вход под root (через VNC провайдера).
+   apt update && apt install -y git curl
+
+2. server-infra:
+   git clone https://github.com/antonkar1612-web/server-infra
+   cd server-infra
+   sudo INSTALL_WG=yes ./bootstrap.sh
+   (При запросе SERVER_IP указать 109.172.92.118. После завершения: passwd anton, затем systemctl reload ssh)
+
+3. server-services:
+   git clone https://github.com/antonkar1612-web/server-services
+
+4. Восстановление секретов и WG:
+   Если есть бэкап (через rclone или локальный архив):
+   mkdir -p /var/backups/server-services
+   rclone copy gdrive:server-backups /var/backups/server-services/
+   tar -xzf /var/backups/server-services/files-*.tar.gz -C /
+   (Это восстановит /root/secrets/ и /etc/wireguard/)
+
+5. Если бэкапа /etc/wireguard/ НЕТ (настройка WG с нуля):
+   # 1. Скрипты маршрутизации (привязка к 109.172.92.118)
+   install -m 755 /root/server-services/scripts/wg-routing-*.sh /usr/local/sbin/
+   
+   # 2. Скрипты split-tunnel
+   install -m 755 /root/server-services/scripts/update-wg-allowed-ips.sh /usr/local/bin/
+   install -m 644 /root/server-services/scripts/chatgpt-ips.txt /usr/local/share/
+   /usr/local/bin/update-wg-allowed-ips.sh
+   
+   # 3. Конфиг wg0.conf (добавить в [Interface])
+   FwMark = 0x109
+   PostUp = /usr/local/sbin/wg-routing-up.sh
+   PostDown = /usr/local/sbin/wg-routing-down.sh
+   systemctl restart wg-quick@wg0
+   
+   # 4. Cron для обновления IP
+   (crontab -l 2>/dev/null; echo "0 4 * * * /usr/local/bin/update-wg-allowed-ips.sh >> /var/log/wg-allowed-ips.log 2>&1") | crontab -
+
+6. Portainer:
+   cd /root/server-services
+   docker compose up -d
+
+7. Проверка:
+   bash /root/server-services/scripts/healthcheck.sh
+
+8. Cron-задачи (если не восстановились из бэкапа):
+   (crontab -l 2>/dev/null; echo "0 3 * * * /root/server-services/scripts/backup-all.sh >> /var/log/backup-all.log 2>&1") | crontab -
+   (crontab -l 2>/dev/null; echo "30 3 * * * /root/server-services/scripts/backup-to-gdrive.sh >> /var/log/backup-gdrive.log 2>&1") | crontab -
+   (crontab -l 2>/dev/null; echo "0 4 * * 0 /root/server-services/scripts/update-all.sh >> /var/log/update-all.log 2>&1") | crontab -
